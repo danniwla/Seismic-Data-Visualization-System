@@ -267,6 +267,10 @@ function log_error($message) {
     file_put_contents($log_file, "[$timestamp] $message\n", FILE_APPEND);
 }
 
+$totalSismos = 0; $poblacionTotalAfectada = 0; $sismoConMayorImpacto = null;
+$estados = []; $fechaInicio = '2020-01-01'; $fechaFin = '2020-12-31';
+$magnitudMinima = '5'; $magnitudMaxima = $profMin = $profMax = $estado = '';
+function h($value) { return htmlspecialchars(is_scalar($value) ? (string)$value : '', ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'); }
 try {
     $conn_string = "host=$host port=$port dbname=$database user=$username password=$password";
     $conn = pg_connect($conn_string);
@@ -274,30 +278,39 @@ try {
         throw new Exception("Failed to connect to database: " . ($conn ? pg_last_error($conn) : 'Connection refused'));
     }
 
-    // Valores predeterminados
-    $anioSeleccionado = isset($_GET['anio']) ? $_GET['anio'] : "2020";
-    $magnitudMinima = isset($_GET['magnitud']) ? floatval($_GET['magnitud']) : 5.0;
+    // Filtros avanzados: parámetros validados y consultas parametrizadas.
+    $fechaInicio = $_GET['inicio'] ?? '2020-01-01';
+    $fechaFin = $_GET['fin'] ?? '2020-12-31';
+    $magnitudMinima = $_GET['magnitud'] ?? '5';
+    $magnitudMaxima = $_GET['magnitud_max'] ?? '';
+    $profMin = $_GET['prof_min'] ?? '';
+    $profMax = $_GET['prof_max'] ?? '';
+    $estado = $_GET['estado'] ?? '';
+    $estados = pg_fetch_all(pg_query($conn, "SELECT DISTINCT BTRIM(nombre_estado) AS nombre FROM dim_sismos WHERE NULLIF(BTRIM(nombre_estado), '') IS NOT NULL ORDER BY nombre")) ?: [];
+    foreach ([$fechaInicio, $fechaFin] as $fecha) {
+        if (!is_string($fecha) || !preg_match('/^\d{4}-\d{2}-\d{2}$/D', $fecha) || !checkdate((int)substr($fecha,5,2),(int)substr($fecha,8,2),(int)substr($fecha,0,4))) throw new Exception('Fecha inválida.');
+    }
+    if ($fechaInicio > $fechaFin) throw new Exception('La fecha inicial debe ser anterior o igual a la final.');
+    foreach ([$magnitudMinima,$magnitudMaxima,$profMin,$profMax] as $valor) {
+        if ($valor !== '' && (!is_numeric($valor) || !is_finite((float)$valor) || (float)$valor < 0)) throw new Exception('Los límites deben ser números no negativos.');
+    }
+    if (($magnitudMinima !== '' && $magnitudMaxima !== '' && (float)$magnitudMinima > (float)$magnitudMaxima) || ($profMin !== '' && $profMax !== '' && (float)$profMin > (float)$profMax)) throw new Exception('El límite mínimo no puede superar al máximo.');
+    if (!is_string($estado) || ($estado !== '' && $estado !== '__sin_estado__' && !in_array($estado,array_column($estados,'nombre'),true))) throw new Exception('Estado inválido.');
+    $params = [$fechaInicio,$fechaFin];
+    $where = ['dt.fecha BETWEEN $1 AND $2'];
+    foreach ([['ds.magnitud >= ', $magnitudMinima],['ds.magnitud <= ', $magnitudMaxima],['ds.profundidad >= ', $profMin],['ds.profundidad <= ', $profMax]] as [$campo,$valor]) {
+        if ($valor !== '') { $params[] = $valor; $where[] = $campo . '$' . count($params); }
+    }
+    if ($estado === '__sin_estado__') { $where[] = "NULLIF(BTRIM(ds.nombre_estado), '') IS NULL"; }
+    elseif ($estado !== '') { $params[] = $estado; $where[] = 'BTRIM(ds.nombre_estado) = $' . count($params); }
+    $sql = "SELECT ds.id_sismo, ds.latitud, ds.longitud, ds.magnitud, ds.profundidad,
+                ds.referencia_de_localizacion AS referencia_localizacion, dt.fecha,
+                COALESCE(fis.poblacion_afectada,0) AS poblacion_afectada,
+                COALESCE(fis.impacto_economico,0) AS impacto_economico
+            FROM dim_sismos ds JOIN fact_impacto_sismos_imputed fis ON ds.id_sismo=fis.id_sismo
+            JOIN dim_tiempo dt ON fis.id_tiempo=dt.id_tiempo WHERE " . implode(' AND ', $where) . " ORDER BY ds.magnitud DESC";
+    $result = pg_query_params($conn,$sql,$params);
 
-    // Obtener datos de sismos desde la fact table
-    $sql = "SELECT 
-                ds.id_sismo,
-                ds.latitud,
-                ds.longitud,
-                ds.magnitud,
-                ds.profundidad,
-                ds.referencia_de_localizacion AS referencia_localizacion,
-                dt.fecha,
-                COALESCE(fis.poblacion_afectada, 0) AS poblacion_afectada,
-                COALESCE(fis.impacto_economico, 0) AS impacto_economico
-            FROM dim_sismos ds
-            JOIN fact_impacto_sismos_imputed fis ON ds.id_sismo = fis.id_sismo
-            JOIN dim_tiempo dt ON fis.id_tiempo = dt.id_tiempo
-            WHERE ds.magnitud >= $1 
-            AND dt.anio = $2
-            ORDER BY ds.magnitud DESC";
-    
-    $result = pg_query_params($conn, $sql, array($magnitudMinima, $anioSeleccionado));
-    
     if (!$result) {
         throw new Exception("Query failed: " . pg_last_error($conn));
     }
@@ -330,7 +343,7 @@ try {
         ];
     }
 
-    echo "<script>var sismoData = " . json_encode($sismosProcesados) . ";</script>";
+    echo "<script>var sismoData = " . json_encode($sismosProcesados, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_INVALID_UTF8_SUBSTITUTE) . ";</script>";
 
     pg_close($conn);
 } catch (Exception $e) {
@@ -348,25 +361,20 @@ try {
     <div class="controls">
         <form method="GET" action="">
             <div class="filter-group">
-                <div class="filter-item">
-                    <label for="anio">Año de Análisis</label>
-                    <select name="anio" id="anio">
-                        <?php
-                        $anios = range(2025, 1900);
-                        foreach ($anios as $anio) {
-                            $selected = ($anio == $anioSeleccionado) ? "selected" : "";
-                            echo "<option value=\"$anio\" $selected>$anio</option>";
-                        }
-                        ?>
-                    </select>
-                </div>
-                <div class="filter-item">
-                    <label for="magnitud">Magnitud Mínima</label>
-                    <input type="number" name="magnitud" id="magnitud" min="4.0" max="9.0" step="0.1" value="<?php echo $magnitudMinima; ?>">
-                </div>
-                <div class="filter-item" style="align-self: flex-end;">
-                    <button type="submit">Aplicar Filtros</button>
-                </div>
+                <div class="filter-item"><label for="inicio">Fecha inicial</label><input type="date" name="inicio" id="inicio" required value="<?php echo h($fechaInicio); ?>"></div>
+                <div class="filter-item"><label for="fin">Fecha final</label><input type="date" name="fin" id="fin" required value="<?php echo h($fechaFin); ?>"></div>
+                <div class="filter-item"><label for="magnitud">Magnitud mínima</label><input type="number" name="magnitud" id="magnitud" min="0" step="any" placeholder="Sin límite" value="<?php echo h($magnitudMinima); ?>"></div>
+                <div class="filter-item"><label for="magnitud_max">Magnitud máxima</label><input type="number" name="magnitud_max" id="magnitud_max" min="0" step="any" placeholder="Sin límite" value="<?php echo h($magnitudMaxima); ?>"></div>
+                <div class="filter-item"><label for="prof_min">Profundidad mínima (km)</label><input type="number" name="prof_min" id="prof_min" min="0" step="any" placeholder="Sin límite" value="<?php echo h($profMin); ?>"></div>
+                <div class="filter-item"><label for="prof_max">Profundidad máxima (km)</label><input type="number" name="prof_max" id="prof_max" min="0" step="any" placeholder="Sin límite" value="<?php echo h($profMax); ?>"></div>
+                <div class="filter-item"><label for="estado">Estado registrado</label><select name="estado" id="estado">
+                    <option value="">Todos los estados</option>
+                    <option value="__sin_estado__" <?php echo $estado === '__sin_estado__' ? 'selected' : ''; ?>>Sin estado identificado</option>
+                    <?php foreach ($estados as $e): ?>
+                    <option value="<?php echo h($e['nombre']); ?>" <?php echo $estado === $e['nombre'] ? 'selected' : ''; ?>><?php echo h($e['nombre']); ?></option>
+                    <?php endforeach; ?>
+                </select></div>
+                <div class="filter-item" style="align-self:flex-end"><button type="submit">Aplicar filtros</button><a href="std.php">Restablecer filtros</a></div>
             </div>
         </form>
     </div>
@@ -399,7 +407,7 @@ try {
                 <?php 
                 if ($sismoConMayorImpacto) {
                     $fecha = date('d/m/Y', strtotime($sismoConMayorImpacto['fecha']));
-                    echo $fecha . " - " . $sismoConMayorImpacto['referencia_localizacion'];
+                    echo $fecha . " - " . h($sismoConMayorImpacto['referencia_localizacion']);
                 } else {
                     echo "No hay datos disponibles";
                 }
@@ -435,12 +443,13 @@ try {
 </div>
 
 <script>
-    var map = L.map('map').setView([23.6345, -102.5528], 5);
+    var map = L.map('map', {preferCanvas: true}).setView([23.6345, -102.5528], 5);
     L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
         maxZoom: 18,
         attribution: '© OpenStreetMap Contributors'
     }).addTo(map);
     
+    function escapeHtml(value) { const node = document.createElement('span'); node.textContent = value; return node.innerHTML; }
     function getColor(impactFactor) {
         if (impactFactor > 10000) return '#9C27B0';
         if (impactFactor > 1000) return '#E91E63';
@@ -467,7 +476,7 @@ try {
                     <span class="popup-label">Población cercana:</span> ${sismo.population.toLocaleString()} personas
                 </div>
                 <div class="popup-data">
-                    <span class="popup-label">Localización:</span> ${sismo.location || 'No disponible'}
+                    <span class="popup-label">Localización:</span> ${escapeHtml(sismo.location || 'No disponible')}
                 </div>
             `;
             
@@ -516,7 +525,7 @@ try {
         noDataMessage.style.boxShadow = '0 4px 12px rgba(0,0,0,0.15)';
         noDataMessage.style.zIndex = '1000';
         noDataMessage.style.textAlign = 'center';
-        noDataMessage.innerHTML = '<h3 style="margin-top:0; color:#3f51b5;">No hay datos de sismos</h3><p>Intenta con diferentes filtros o parámetrosPRESUPUESTO de búsqueda</p>';
+        noDataMessage.innerHTML = '<h3 style="margin-top:0; color:#3f51b5;">No hay datos de sismos</h3><p>Intenta con diferentes filtros o parámetros de búsqueda</p>';
         document.getElementById('map').appendChild(noDataMessage);
     }
     
@@ -534,7 +543,7 @@ try {
     legend.addTo(map);
     
     function formatDate(dateString) {
-        var date = new Date(dateString);
+        var date = new Date(dateString + "T00:00:00");
         var day = String(date.getDate()).padStart(2, '0');
         var month = String(date.getMonth() + 1).padStart(2, '0');
         var year = date.getFullYear();
@@ -545,7 +554,7 @@ try {
         const magnitudes = sismoData.map(sismo => sismo.magnitude);
         const depths = sismoData.map(sismo => sismo.depth);
         const populations = sismoData.map(sismo => sismo.population);
-        const dates = sismoData.map(sismo => new Date(sismo.date));
+        const dates = sismoData.map(sismo => new Date(sismo.date + "T00:00:00"));
 
         new Chart(document.getElementById('magnitudeHistogram'), {
             type: 'bar',
@@ -671,8 +680,8 @@ try {
     }
 
     function generateHistogramData(data) {
-        const min = Math.floor(Math.min(...data));
-        const max = Math.ceil(Math.max(...data));
+        const min = Math.floor(data.reduce((a,b) => Math.min(a,b), Infinity));
+        const max = Math.ceil(data.reduce((a,b) => Math.max(a,b), -Infinity));
         const binSize = 0.5;
         const bins = {};
 
@@ -689,8 +698,8 @@ try {
     }
 
     function generateHistogramLabels(data) {
-        const min = Math.floor(Math.min(...data));
-        const max = Math.ceil(Math.max(...data));
+        const min = Math.floor(data.reduce((a,b) => Math.min(a,b), Infinity));
+        const max = Math.ceil(data.reduce((a,b) => Math.max(a,b), -Infinity));
         const binSize = 0.5;
         const labels = [];
 

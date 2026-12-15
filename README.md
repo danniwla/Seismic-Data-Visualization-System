@@ -12,31 +12,106 @@ This project is a seismic data visualization system designed to provide insights
 - **INEGI Data**: Statistical data provided by the Instituto Nacional de Estadística y Geografía.
 
 ## Installation
-To get started with this project, follow these instructions:
 
-1. Clone the repository:
-   ```bash
-   git clone https://github.com/gabrielhuav/DWSismos.git
-   cd DWSismos
-   ```
+Requirements: Git, Docker Desktop and Docker Compose.
 
-2. Build and run the Docker containers:
-   ```bash
-   docker-compose up -d
-   ```
+```bash
+git clone https://github.com/danniwla/Seismic-Data-Visualization-System.git
+cd Seismic-Data-Visualization-System
+docker compose up -d --build
+```
 
-3. Set up the PostgreSQL database:
-   - Ensure that PostgreSQL is running and properly configured.
-   - Create a database for the application.
+The PostgreSQL service initializes the `datawarehouse` database using the SQL scripts in `sql/` when its data volume is empty. Initial loading may take several minutes. Existing volumes retain their data; do not delete them merely to restart the application.
 
-4. Import the necessary data:
-   - Follow the instructions in the `data/` directory to import data from SSN and INEGI.
+```bash
+docker compose ps
+docker compose exec db pg_isready -U postgres -d datawarehouse
+```
+
+The web service connects to PostgreSQL using the internal hostname `db` and port 5432. Ensure host ports 80 and 5433 are available before starting the services.
 
 ## Usage
-Once the installation is complete, you can access the application by navigating to `http://localhost:your_port` in your web browser. Replace `your_port` with the port number specified in the `docker-compose.yml` file.
+
+Open [http://localhost/vista.html](http://localhost/vista.html) after initialization. The dashboard provides seismic, population and economic views. The local PHP/PostgreSQL version is required for database-backed filters; a static publication cannot execute PHP.
+
+## Data warehouse
+
+The local database was verified with the following counts:
+
+| Table | Rows |
+|---|---:|
+| dim_sismos | 319592 |
+| dim_tiempo | 319592 |
+| dim_zonas | 32 |
+| dim_economia | 32 |
+| fact_impacto_sismos_imputed | 196576 |
+
+These counts describe the tested local dataset, not a live feed. The fact table contains 196576 distinct seismic event identifiers in the tested snapshot.
+
+## Academic contribution: advanced seismic filters
+
+This fork implements an improvement in `src/std.php` for the database coursework at ESCOM-IPN.
+
+| Before | After |
+|---|---|
+| Year filter | Start and end dates |
+| Minimum magnitude | Minimum and maximum magnitude |
+| No depth range in the main filter | Minimum and maximum depth |
+| No state selector in the main filter | Recorded state selector |
+| Basic filtering | Range validation and reset controls |
+
+The map and statistics respond to the selected filters. The existing warehouse schema and other dashboard views are preserved.
+
+Implementation: [commit 5df6f92](https://github.com/danniwla/Seismic-Data-Visualization-System/commit/5df6f92).
+
+### Before and after evidence
+
+**Original interface**
+
+![Original filters and map](docs/evidencias/antes/02_mapa_filtros_originales.png)
+
+![Original statistics](docs/evidencias/antes/01_estadisticas_originales.png)
+
+Additional original views: [economic charts](docs/evidencias/antes/03_graficas_economicas_originales.png) and [population distribution](docs/evidencias/antes/04_distribucion_poblacional_original.png).
+
+**Improved interface**
+
+![Advanced filters](docs/evidencias/despues/01_filtros_avanzados.png)
+
+![Filtered results](docs/evidencias/despues/02_resultados_filtrados.png)
+
+### Validation
+
+The test case selected Oaxaca, dates from 2020-01-01 to 2020-12-31, magnitude from 5 to 7 and depth from 0 to 100 km.
+
+```sql
+SELECT COUNT(*) AS total_sismos, MAX(s.magnitud) AS magnitud_maxima
+FROM fact_impacto_sismos_imputed f
+JOIN dim_sismos s ON f.id_sismo = s.id_sismo
+JOIN dim_tiempo t ON f.id_tiempo = t.id_tiempo
+WHERE t.fecha BETWEEN '2020-01-01' AND '2020-12-31'
+  AND s.magnitud BETWEEN 5 AND 7
+  AND s.profundidad BETWEEN 0 AND 100
+  AND s.nombre_estado = 'Oaxaca';
+```
+
+Observed PostgreSQL result: **11 events, maximum magnitude 6.0**. The event count matches the dashboard.
+
+| Test | Result |
+|---|---|
+| PHP syntax check (`php -l`) | Passed |
+| Combined filters | Passed |
+| Change state to Guerrero | Passed |
+| Invalid magnitude range (8 to 7) | Passed: rejected |
+| Reset filters | Passed |
+| SQL event count comparison | Passed |
+
+### Future work
+
+The scope of this submission is the advanced filtering improvement. Further enhancements to the existing interactive map, additional dynamic charts and statistics, and export to CSV, Excel or PDF remain proposals and are not claimed as implemented contributions.
 
 ## Data Sources
-- **Servicio Sismológico Nacional (SSN)**: Provides real-time seismic activity data in Mexico.
+- **Servicio Sismológico Nacional (SSN)**: Provides seismic activity data in Mexico. This application uses an imported historical dataset.
 - **Instituto Nacional de Estadística y Geografía (INEGI)**: Provides statistical data related to geographical and demographic information.
 
 ## Contributing
